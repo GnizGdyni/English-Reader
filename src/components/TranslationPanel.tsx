@@ -270,7 +270,30 @@ export function TranslationPanel({
             </div>
           </div>
 
-          <p className="word-popup__pl">{state.result.translation}</p>
+          <div className="word-popup__pl-row">
+            <p className="word-popup__pl">{state.result.translation}</p>
+            {state.result.aiUsed && (
+              <span
+                className="word-popup__ai-badge"
+                title={
+                  state.result.aiModel
+                    ? `Ulepszone przez Groq (${state.result.aiModel})`
+                    : 'Ulepszone przez Groq AI'
+                }
+              >
+                AI
+              </span>
+            )}
+          </div>
+
+          {state.result.aiUsed && (
+            <p className="word-popup__ai-note">
+              Tłumaczenie doprecyzowane przez AI
+              {state.result.aiModel
+                ? ` · ${state.result.aiModel.replace(/^openai\//, '')}`
+                : ''}
+            </p>
+          )}
 
           {state.result.explanation && (
             <p className="word-popup__note">{state.result.explanation}</p>

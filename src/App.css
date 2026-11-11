@@ -1987,13 +1987,44 @@ mark.lookup-highlight--sentence {
   cursor: default;
 }
 
-.word-popup__pl {
+.word-popup__pl-row {
   margin: 0.12rem 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.55rem;
+}
+
+.word-popup__pl {
+  margin: 0;
   font-family: "Literata", Georgia, serif;
   font-size: 1.65rem;
   font-weight: 700;
   line-height: 1.2;
   color: #fff;
+}
+
+.word-popup__ai-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.18rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  color: #102018;
+  background: linear-gradient(135deg, #7df0c4 0%, #5ec8c8 55%, #4aa0d8 100%);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 18%);
+}
+
+.word-popup__ai-note {
+  margin: 0.28rem 0 0;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  color: #8fd4c8;
+  letter-spacing: 0.02em;
 }
 
 .word-popup__note {

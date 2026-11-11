@@ -5,8 +5,9 @@ import {
   type LocalDictDebug,
   type LocalDictEntry,
 } from './localDict'
+import { fetchGroqGloss, needsGroqBoost } from './groqGloss'
 
-const CACHE_KEY = 'english-reader:translate-v15'
+const CACHE_KEY = 'english-reader:translate-v16-groq'
 const CACHE_MAX = 400
 
 const cache = new Map<string, TranslationResult>()
@@ -395,7 +396,7 @@ export async function translate(
   const hasSentence =
     !!sentence && sentence.toLowerCase() !== term.toLowerCase()
 
-  const cacheKey = `v15::${term.toLowerCase()}::${(sentence ?? '').toLowerCase()}`
+  const cacheKey = `v16g::${term.toLowerCase()}::${(sentence ?? '').toLowerCase()}`
   const cached = cache.get(cacheKey)
   if (cached) return cached
 
@@ -486,11 +487,55 @@ async function translateInternal(
   const explanation =
     explanationParts.length > 0 ? explanationParts.join(' ') : undefined
 
+  let finalTranslation = translation
+  let finalExplanation = explanation
+  let aiUsed = false
+  let aiModel: string | undefined
+
+  // Smart fallback (test): Groq only when classic gloss looks weak
+  if (needsGroqBoost(term, translation, hasSentence)) {
+    const groq = await fetchGroqGloss({
+      term,
+      context: hasSentence ? sentence : undefined,
+      baseline: translation,
+    })
+    if (groq.ok && isAcceptableGloss(term, groq.gloss)) {
+      finalTranslation = cleanGloss(term, groq.gloss)
+      aiUsed = true
+      aiModel = groq.model
+      if (groq.note) {
+        const note = groq.note.trim()
+        if (
+          note &&
+          (!finalExplanation ||
+            !finalExplanation.toLowerCase().includes(note.toLowerCase()))
+        ) {
+          finalExplanation = finalExplanation
+            ? `${finalExplanation} · ${note}`
+            : note
+        }
+      }
+      if (import.meta.env.DEV) {
+        console.info('[groq] used', { term, gloss: finalTranslation, model: aiModel })
+      }
+    } else if (import.meta.env.DEV) {
+      console.info('[groq] skipped', {
+        term,
+        reason: groq.ok ? 'weak_gloss' : groq.reason,
+      })
+    }
+  }
+
   const result: TranslationResult = {
     term,
     headword: headword !== term ? headword : undefined,
-    translation,
-    explanation,
+    translation: finalTranslation,
+    explanation: finalExplanation,
+  }
+
+  if (aiUsed) {
+    result.aiUsed = true
+    if (aiModel) result.aiModel = aiModel
   }
 
   if (exampleEn) {

@@ -73,6 +73,10 @@ export type TranslationResult = {
   context?: string
   /** Polish translation of that context. */
   contextTranslation?: string
+  /** True when Groq smart-fallback improved the gloss (test branch). */
+  aiUsed?: boolean
+  /** Model id when aiUsed, e.g. openai/gpt-oss-20b */
+  aiModel?: string
 }
 
 export type TranslationState =
