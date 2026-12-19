@@ -1,7 +1,5 @@
 import { useEffect, useId, useState, type CSSProperties } from 'react'
 import type { ReaderNavSnapshot } from '../types'
-import type { EpubTypography } from '../lib/epubTypography'
-import { EpubTypographyControls } from './EpubTypographyControls'
 
 type Props = {
   expanded: boolean
@@ -12,10 +10,6 @@ type Props = {
   onSeekPercent: (percent: number) => void
   autoSpeak: boolean
   onToggleAutoSpeak: () => void
-  studyCount: number
-  onOpenStudy: () => void
-  epubTypography?: EpubTypography
-  onEpubTypographyChange?: (next: EpubTypography) => void
 }
 
 function formatNavLabel(nav: ReaderNavSnapshot): string {
@@ -36,10 +30,6 @@ export function ReaderDock({
   onSeekPercent,
   autoSpeak,
   onToggleAutoSpeak,
-  studyCount,
-  onOpenStudy,
-  epubTypography,
-  onEpubTypographyChange,
 }: Props) {
   const sliderId = useId()
   const [sliderValue, setSliderValue] = useState(nav.percent)
@@ -76,30 +66,7 @@ export function ReaderDock({
             </span>
             <span className="reader-dock__tool-label">Czytaj</span>
           </button>
-
-          <button
-            type="button"
-            className="reader-dock__tool"
-            onClick={onOpenStudy}
-            title="Słownik — zapisane słówka"
-          >
-            <span className="reader-dock__tool-icon" aria-hidden>
-              あ
-            </span>
-            <span className="reader-dock__tool-label">Słownik</span>
-            {studyCount > 0 && (
-              <span className="reader-dock__tool-badge">{studyCount}</span>
-            )}
-          </button>
         </div>
-      )}
-
-      {expanded && epubTypography && onEpubTypographyChange && (
-        <EpubTypographyControls
-          value={epubTypography}
-          onChange={onEpubTypographyChange}
-          compact
-        />
       )}
 
       {expanded && (

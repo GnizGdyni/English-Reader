@@ -5,7 +5,7 @@ Gałąź: `feature/groq-smart-fallback`
 ## Co robi
 
 1. Najpierw klasyczny pipeline (Google/MyMemory + lokalny słownik).
-2. Jeśli jest **zdanie-kontekst** albo gloss wygląda słabo → woła Groq (`openai/gpt-oss-20b`).
+2. Jeśli jest **zdanie-kontekst** albo gloss wygląda słabo → woła Groq (`openai/gpt-oss-120b`).
 3. W popupie pojawia się badge **AI** + napis „Tłumaczenie doprecyzowane przez AI”.
 
 Klucz API zostaje na serwerze (`GROQ_API_KEY`), nigdy w `VITE_*`.

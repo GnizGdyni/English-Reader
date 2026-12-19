@@ -13,6 +13,71 @@ export type LookupPayload = {
   context?: string
   /** Absolute offsets in flattened text — for persistent highlight. */
   highlight?: { start: number; end: number }
+  /** 0-based occurrence of `term` inside `context`. */
+  occurrence?: number
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 0-based occurrence of `term` covering `offset` in `text`. */
+export function occurrenceInText(
+  text: string,
+  term: string,
+  offset: number,
+): number {
+  const clean = term.replace(/\s+/g, ' ').trim()
+  if (!clean || !text) return 0
+  const re = new RegExp(`\\b${escapeRegExp(clean)}\\b`, 'gi')
+  let occ = 0
+  let best = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const start = m.index
+    const end = start + m[0].length
+    if (offset >= start && offset <= end) return occ
+    if (start <= offset) best = occ
+    else break
+    occ++
+    if (m[0].length === 0) re.lastIndex++
+  }
+  return best
+}
+
+function contextSpan(
+  text: string,
+  start: number,
+  end: number,
+): { from: number; to: number } {
+  if (!text || start < 0 || end > text.length || start >= end) {
+    return {
+      from: Math.max(0, start - 40),
+      to: Math.min(text.length, end + 40),
+    }
+  }
+  const mid = Math.floor((start + end) / 2)
+  const bounds = sentenceBoundsAt(text, mid)
+  if (bounds) return { from: bounds.start, to: bounds.end }
+  return {
+    from: Math.max(0, start - 60),
+    to: Math.min(text.length, end + 60),
+  }
+}
+
+/** Occurrence of `term` inside the same span `sentenceAround` returns. */
+export function occurrenceInContext(
+  text: string,
+  start: number,
+  end: number,
+  term: string,
+): number {
+  const span = contextSpan(text, start, end)
+  return occurrenceInText(
+    text.slice(span.from, span.to),
+    term,
+    start - span.from,
+  )
 }
 
 const HIGHLIGHT_CLASS = 'lookup-highlight'
@@ -415,6 +480,7 @@ export function lookupAtPoint(
     return {
       term,
       context: sentenceAround(local, bounds.start, bounds.end),
+      occurrence: occurrenceInContext(local, bounds.start, bounds.end, term),
     }
   }
 
@@ -427,6 +493,7 @@ export function lookupAtPoint(
     term,
     context: sentenceAround(text, bounds.start, bounds.end),
     highlight: { start: bounds.start, end: bounds.end },
+    occurrence: occurrenceInContext(text, bounds.start, bounds.end, term),
   }
 }
 
@@ -647,6 +714,7 @@ export function lookupFromOffsets(
     term,
     context: sentenceAround(text, start, end),
     highlight: { start, end },
+    occurrence: occurrenceInContext(text, start, end, term),
   }
 }
 
@@ -825,10 +893,12 @@ export function selectionLookup(
     const end = indexOf(range.endContainer, range.endOffset)
     if (start != null && end != null && end > start) {
       const fromIndex = normalizeTerm(text.slice(start, end))
+      const resolved = fromIndex || term
       return {
-        term: fromIndex || term,
+        term: resolved,
         context: sentenceAround(text, start, end),
         highlight: { start, end },
+        occurrence: occurrenceInContext(text, start, end, resolved),
       }
     }
   } catch {
@@ -842,6 +912,12 @@ export function selectionLookup(
       term,
       context: sentenceAround(localText, idx, idx + term.length),
       highlight: { start: idx, end: idx + term.length },
+      occurrence: occurrenceInContext(
+        localText,
+        idx,
+        idx + term.length,
+        term,
+      ),
     }
   }
 

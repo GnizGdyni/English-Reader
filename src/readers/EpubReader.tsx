@@ -20,7 +20,7 @@ import {
 } from '../lib/selection'
 import { usePageSwipe } from '../hooks/usePageSwipe'
 import { useChromeSwipe } from '../hooks/useChromeSwipe'
-import { createSwipeGesture } from '../lib/swipeGesture'
+import { attachSwipe } from '../lib/swipeGesture'
 import type { SentenceLookupPayload, LookupAnchor } from './PdfReader'
 import {
   SelectionHandles,
@@ -50,7 +50,12 @@ type Props = {
   onChromeHide?: () => void
   initialCfi?: string
   keepHighlight?: boolean
-  onLookup: (term: string, context?: string, anchor?: LookupAnchor) => void
+  onLookup: (
+    term: string,
+    context?: string,
+    anchor?: LookupAnchor,
+    occurrence?: number,
+  ) => void
   onSentenceLookup?: (payload: SentenceLookupPayload) => void
   onNavLabel: (label: string) => void
   onProgress?: (progress: {
@@ -66,7 +71,8 @@ type Props = {
 
 const EPUB_HIGHLIGHT_CSS = `
 html, body {
-  touch-action: manipulation !important;
+  /* Own both axes in JS — same path for ←→ pages and ↑↓ chrome */
+  touch-action: none !important;
   -webkit-user-select: text;
   user-select: text;
 }
@@ -129,7 +135,12 @@ function runEpubWordLookup(
   clientX: number,
   clientY: number,
   opts: {
-    onLookup: (term: string, context?: string, anchor?: LookupAnchor) => void
+    onLookup: (
+      term: string,
+      context?: string,
+      anchor?: LookupAnchor,
+      occurrence?: number,
+    ) => void
     onSentenceLookup?: (payload: SentenceLookupPayload) => void
     gripsActive: boolean
     clearGrips: () => void
@@ -155,14 +166,19 @@ function runEpubWordLookup(
       opts.onSentenceLookup({ sentence: selected.term, anchor })
       return
     }
-    opts.onLookup(selected.term, selected.context, anchor)
+    opts.onLookup(
+      selected.term,
+      selected.context,
+      anchor,
+      selected.occurrence,
+    )
     return
   }
 
   const hit = lookupAtPoint(body, clientX, clientY)
   if (!hit) return
   highlightLookup(body, hit)
-  opts.onLookup(hit.term, hit.context, anchorFromBody(body))
+  opts.onLookup(hit.term, hit.context, anchorFromBody(body), hit.occurrence)
 }
 
 export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader(
@@ -263,7 +279,7 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
     slideTimerRef.current = window.setTimeout(() => {
       setPageSlide('idle')
       slideTimerRef.current = null
-    }, 380)
+    }, 180)
   }, [])
 
   const goPrev = useCallback(() => {
@@ -373,12 +389,15 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
       const doc = contents.document
       const body = doc.body
       if (body) invalidateTextIndex(body)
-      if (!doc.head.querySelector('style[data-lookup-hl]')) {
-        const style = doc.createElement('style')
-        style.setAttribute('data-lookup-hl', '1')
-        style.textContent = EPUB_HIGHLIGHT_CSS
-        doc.head.appendChild(style)
+      let hlStyle = doc.head.querySelector(
+        'style[data-lookup-hl]',
+      ) as HTMLStyleElement | null
+      if (!hlStyle) {
+        hlStyle = doc.createElement('style')
+        hlStyle.setAttribute('data-lookup-hl', '1')
+        doc.head.appendChild(hlStyle)
       }
+      hlStyle.textContent = EPUB_HIGHLIGHT_CSS
 
       let timer: ReturnType<typeof setTimeout> | null = null
       let tapTimer: ReturnType<typeof setTimeout> | null = null
@@ -405,12 +424,11 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
         }
       }
 
-      const swipeTarget = doc.body ?? doc.documentElement
-      const pageChromeSwipe = createSwipeGesture({
+      // Same simple swipe as chrome (góra/dół) — also left/right for pages
+      const detachSwipe = attachSwipe(doc.documentElement, {
         axis: 'both',
-        distance: 64,
-        velocity: 0.45,
-        axisRatio: 1.6,
+        threshold: 48,
+        axisRatio: 1.2,
         onSwipe: (dir) => {
           if (longFired) return
           swipeDone = true
@@ -429,7 +447,6 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
           else onChromeShowRef.current?.()
         },
       })
-      const detachSwipe = pageChromeSwipe.attach(swipeTarget)
 
       const runWord = (x: number, y: number) => {
         const el = doc.body
@@ -486,14 +503,13 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
 
       const onDown = (e: PointerEvent) => {
         if (e.button !== 0) return
-        // Swipe is touch/pen-only; mouse still gets tap / long-press
         longFired = false
         cancelledPress = false
         swipeDone = false
         start = { x: e.clientX, y: e.clientY }
         clearTimer()
         timer = setTimeout(() => {
-          if (swipeDone || pageChromeSwipe.movedPastSlop()) return
+          if (swipeDone || cancelledPress) return
           longFired = true
           clearTapTimer()
           lastTap = null
@@ -512,7 +528,7 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
         if (longFired || swipeDone) return
         const dx = e.clientX - start.x
         const dy = e.clientY - start.y
-        if (Math.hypot(dx, dy) > MOVE || pageChromeSwipe.movedPastSlop()) {
+        if (Math.hypot(dx, dy) > MOVE) {
           clearTimer()
           cancelledPress = true
         }
@@ -664,21 +680,40 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
         )
       })
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowRight') {
-        onNavigateRef.current?.()
-        void rendition.next()
+    const onPageKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (e.altKey || e.ctrlKey || e.metaKey) return
+      const target = e.target as
+        | { tagName?: string; isContentEditable?: boolean }
+        | null
+      if (target) {
+        const tag = target.tagName
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return
+        }
       }
-      if (e.key === 'ArrowLeft') {
-        onNavigateRef.current?.()
-        void rendition.prev()
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault()
+        goNextRef.current()
+        return
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault()
+        goPrevRef.current()
       }
     }
-    window.addEventListener('keydown', onKey)
+    // iframe key events do not bubble to the parent window
+    rendition.on('keydown', onPageKey)
+    window.addEventListener('keydown', onPageKey)
 
     return () => {
       cancelled = true
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onPageKey)
       if (slideTimerRef.current) {
         clearTimeout(slideTimerRef.current)
         slideTimerRef.current = null
@@ -782,7 +817,7 @@ export const EpubReader = forwardRef<ReaderNavHandle, Props>(function EpubReader
             })
             return
           }
-          onLookup(payload.term, payload.context, anchor)
+          onLookup(payload.term, payload.context, anchor, payload.occurrence)
         }}
         onDismiss={clearGrips}
       />

@@ -27,7 +27,12 @@ type Props = {
   file: File
   focusMode?: boolean
   keepHighlight?: boolean
-  onLookup: (term: string, context?: string, anchor?: LookupAnchor) => void
+  onLookup: (
+    term: string,
+    context?: string,
+    anchor?: LookupAnchor,
+    occurrence?: number,
+  ) => void
   onSentenceLookup?: (payload: SentenceLookupPayload) => void
   onNavLabel: (label: string) => void
   onProgress?: (percent: number) => void
@@ -195,7 +200,7 @@ export const TxtReader = forwardRef<ReaderNavHandle, Props>(function TxtReader(
           onSentenceLookup({ sentence: selected.term, anchor })
           return
         }
-        onLookup(selected.term, selected.context, anchor)
+        onLookup(selected.term, selected.context, anchor, selected.occurrence)
         return
       }
 
@@ -205,7 +210,7 @@ export const TxtReader = forwardRef<ReaderNavHandle, Props>(function TxtReader(
       const hit = lookupAtPoint(el, clientX, clientY)
       if (hit) {
         highlightLookup(el, hit)
-        onLookup(hit.term, hit.context, anchorFromRoot(el))
+        onLookup(hit.term, hit.context, anchorFromRoot(el), hit.occurrence)
       }
     },
     [onLookup, onSentenceLookup, gripRange, clearGrips],
@@ -230,7 +235,7 @@ export const TxtReader = forwardRef<ReaderNavHandle, Props>(function TxtReader(
       onSentenceLookup({ sentence: payload.term, anchor })
       return
     }
-    onLookup(payload.term, payload.context, anchor)
+    onLookup(payload.term, payload.context, anchor, payload.occurrence)
   }, [onLookup, onSentenceLookup, gripRange, clearGrips])
 
   const openGripsAt = useCallback((clientX: number, clientY: number) => {

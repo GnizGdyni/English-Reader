@@ -49,6 +49,8 @@ export type TranslationExample = {
   en: string
   /** Polish translation of the example; may be missing if lookup failed. */
   pl?: string | null
+  /** Polish form of the looked-up word recovered from tagged MT. */
+  plHit?: string | null
 }
 
 /** Viewport rect used to place translation popups near the text. */
@@ -75,7 +77,7 @@ export type TranslationResult = {
   contextTranslation?: string
   /** True when Groq smart-fallback improved the gloss (test branch). */
   aiUsed?: boolean
-  /** Model id when aiUsed, e.g. openai/gpt-oss-20b */
+  /** Model id when aiUsed, e.g. openai/gpt-oss-120b */
   aiModel?: string
 }
 

@@ -83,25 +83,33 @@ begin
   via_pos := null;
   via_tags := null;
 
-  select f.form, f.word, f.pos, f.tags
-    into via_form, via_lemma, via_pos, via_tags
-  from dict_forms f
-  where lower(f.form) = q
-  order by case when lower(f.word) <> q then 0 else 1 end
-  limit 1;
-
-  if via_lemma is not null then
-    lemma := via_lemma;
-  end if;
-
-  if not exists (
-    select 1 from dict_words w where lower(w.word) = lower(lemma) limit 1
-  ) and lemma <> q then
+  -- If the query is already a dictionary headword (read, book, …),
+  -- do NOT redirect via forms to lookalikes (reed, bake, …).
+  if exists (
+    select 1 from dict_words w where lower(w.word) = q limit 1
+  ) then
     lemma := q;
-    via_form := null;
-    via_lemma := null;
-    via_pos := null;
-    via_tags := null;
+  else
+    select f.form, f.word, f.pos, f.tags
+      into via_form, via_lemma, via_pos, via_tags
+    from dict_forms f
+    where lower(f.form) = q
+    order by length(f.word) asc, f.word asc
+    limit 1;
+
+    if via_lemma is not null then
+      lemma := via_lemma;
+    end if;
+
+    if not exists (
+      select 1 from dict_words w where lower(w.word) = lower(lemma) limit 1
+    ) and lemma <> q then
+      lemma := q;
+      via_form := null;
+      via_lemma := null;
+      via_pos := null;
+      via_tags := null;
+    end if;
   end if;
 
   for row_rec in

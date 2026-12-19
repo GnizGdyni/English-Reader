@@ -88,9 +88,25 @@ export function localDictPlugin(): Plugin {
 
       let lemma = q
       let viaForm: DictHit['viaForm'] = null
-      if (formRows.length > 0) {
+
+      // Prefer headword match — never redirect "read"→"reed" / "book"→"bake"
+      let wordRows = database
+        .prepare(
+          `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
+        )
+        .all(q) as Array<{
+        word: string
+        pos: string
+        gloss: string | null
+      }>
+
+      if (!wordRows.length && formRows.length > 0) {
         const best =
-          formRows.find((r) => r.word.toLowerCase() !== q) ?? formRows[0]!
+          [...formRows].sort(
+            (a, b) =>
+              a.word.length - b.word.length ||
+              a.word.localeCompare(b.word),
+          )[0]!
         lemma = best.word
         viaForm = {
           form: best.form,
@@ -98,26 +114,16 @@ export function localDictPlugin(): Plugin {
           pos: best.pos,
           tags: best.tags,
         }
-      }
-
-      let wordRows = database
-        .prepare(
-          `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
-        )
-        .all(lemma) as Array<{
-        word: string
-        pos: string
-        gloss: string | null
-      }>
-
-      if (!wordRows.length && lemma !== q) {
         wordRows = database
           .prepare(
             `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
           )
-          .all(q) as typeof wordRows
-        lemma = q
-        viaForm = null
+          .all(lemma) as typeof wordRows
+
+        if (!wordRows.length && lemma !== q) {
+          lemma = q
+          viaForm = null
+        }
       }
 
       const exStmt = database.prepare(

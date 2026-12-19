@@ -1,16 +1,15 @@
 import { useEffect, type RefObject } from 'react'
-import { createSwipeGesture } from '../lib/swipeGesture'
+import { attachSwipe } from '../lib/swipeGesture'
 
 type Options = {
   onShow: () => void
   onHide: () => void
-  /** Current chrome visibility — vertical swipe toggles show/hide. */
   visible?: boolean
   enabled?: boolean
 }
 
 /**
- * Vertical chrome toggle (touch/pen only).
+ * Vertical chrome toggle — reference gesture (up/down).
  */
 export function useChromeSwipe(
   targetRef: RefObject<HTMLElement | null>,
@@ -20,11 +19,10 @@ export function useChromeSwipe(
     const el = targetRef.current
     if (!el || !enabled) return
 
-    const gesture = createSwipeGesture({
+    return attachSwipe(el, {
       axis: 'y',
-      distance: 72,
-      velocity: 0.4,
-      axisRatio: 1.6,
+      threshold: 48,
+      axisRatio: 1.2,
       shouldIgnore: (e) => {
         const t = e.target
         return (
@@ -45,7 +43,5 @@ export function useChromeSwipe(
         else onShow()
       },
     })
-
-    return gesture.attach(el)
   }, [targetRef, onShow, onHide, visible, enabled])
 }

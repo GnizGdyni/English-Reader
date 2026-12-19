@@ -71,9 +71,18 @@ function lookup(query) {
 
     let lemma = q
     let viaForm = null
-    if (formRows.length > 0) {
-      const best =
-        formRows.find((r) => r.word.toLowerCase() !== q) ?? formRows[0]
+
+    // Prefer headword match — never redirect "read"→"reed" / "book"→"bake"
+    let wordRows = database
+      .prepare(
+        `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
+      )
+      .all(q)
+
+    if (!wordRows.length && formRows.length > 0) {
+      const best = [...formRows].sort(
+        (a, b) => a.word.length - b.word.length || a.word.localeCompare(b.word),
+      )[0]
       lemma = best.word
       viaForm = {
         form: best.form,
@@ -81,22 +90,16 @@ function lookup(query) {
         pos: best.pos,
         tags: best.tags,
       }
-    }
-
-    let wordRows = database
-      .prepare(
-        `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
-      )
-      .all(lemma)
-
-    if (!wordRows.length && lemma !== q) {
       wordRows = database
         .prepare(
           `SELECT word, pos, gloss FROM words WHERE word = ? COLLATE NOCASE LIMIT 6`,
         )
-        .all(q)
-      lemma = q
-      viaForm = null
+        .all(lemma)
+
+      if (!wordRows.length && lemma !== q) {
+        lemma = q
+        viaForm = null
+      }
     }
 
     const exStmt = database.prepare(

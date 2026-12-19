@@ -156,6 +156,7 @@ export function TranslationPanel({
     state.status === 'ready' ? state.result.translation : '',
     state.status === 'ready' ? state.result.explanation : '',
     state.status === 'ready' ? state.result.example?.en : '',
+    state.status === 'ready' ? state.result.example?.plHit : '',
   ])
 
   useEffect(() => {
@@ -333,7 +334,9 @@ export function TranslationPanel({
                     {highlightTerm(
                       state.result.example.pl,
                       'word-popup__ex-hit word-popup__ex-hit--pl',
-                      ...polishGlossNeedles(state.result.translation),
+                      ...(state.result.example.plHit
+                        ? [state.result.example.plHit]
+                        : polishGlossNeedles(state.result.translation)),
                     )}
                   </span>
                 </p>

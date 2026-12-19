@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from 'react'
-import { createSwipeGesture } from '../lib/swipeGesture'
+import { attachSwipe } from '../lib/swipeGesture'
 
 type Options = {
   onPrev: () => void
@@ -8,8 +8,7 @@ type Options = {
 }
 
 /**
- * Horizontal page swipe (touch/pen only).
- * Mouse is ignored — desktop uses nav buttons; drag selects text.
+ * Horizontal page swipe — same detector as chrome (vertical), axis = x.
  */
 export function usePageSwipe(
   targetRef: RefObject<HTMLElement | null>,
@@ -19,11 +18,10 @@ export function usePageSwipe(
     const el = targetRef.current
     if (!el || !enabled) return
 
-    const gesture = createSwipeGesture({
+    return attachSwipe(el, {
       axis: 'x',
-      distance: 64,
-      velocity: 0.45,
-      axisRatio: 1.6,
+      threshold: 48,
+      axisRatio: 1.2,
       onSwipe: (dir) => {
         const sel = window.getSelection()?.toString().trim()
         if (sel) return
@@ -31,7 +29,5 @@ export function usePageSwipe(
         else if (dir === 'right') onPrev()
       },
     })
-
-    return gesture.attach(el)
   }, [targetRef, onPrev, onNext, enabled])
 }

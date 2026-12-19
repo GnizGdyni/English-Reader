@@ -27,7 +27,7 @@ import {
   estimatePdfCropInsets,
   type PdfCropInsets,
 } from '../lib/pdfContentBox'
-import { usePageSwipe } from '../hooks/usePageSwipe'
+import { attachSwipe } from '../lib/swipeGesture'
 import { usePressLookup } from '../hooks/usePressLookup'
 import {
   SelectionHandles,
@@ -59,9 +59,18 @@ type Props = {
   url: string
   focusMode?: boolean
   swipeEnabled?: boolean
+  chromeSwipeEnabled?: boolean
+  chromeVisible?: boolean
+  onChromeShow?: () => void
+  onChromeHide?: () => void
   initialPage?: number
   keepHighlight?: boolean
-  onLookup: (term: string, context?: string, anchor?: LookupAnchor) => void
+  onLookup: (
+    term: string,
+    context?: string,
+    anchor?: LookupAnchor,
+    occurrence?: number,
+  ) => void
   onSentenceLookup?: (payload: SentenceLookupPayload) => void
   onNavLabel: (label: string) => void
   onPageChange?: (page: number, totalPages: number) => void
@@ -86,6 +95,10 @@ export const PdfReader = forwardRef<ReaderNavHandle, Props>(function PdfReader(
     url,
     focusMode = false,
     swipeEnabled = true,
+    chromeSwipeEnabled = false,
+    chromeVisible = true,
+    onChromeShow,
+    onChromeHide,
     initialPage = 1,
     keepHighlight = false,
     onLookup,
@@ -99,6 +112,16 @@ export const PdfReader = forwardRef<ReaderNavHandle, Props>(function PdfReader(
 ) {
   const onNavigateRef = useRef(onNavigate)
   onNavigateRef.current = onNavigate
+  const onChromeShowRef = useRef(onChromeShow)
+  onChromeShowRef.current = onChromeShow
+  const onChromeHideRef = useRef(onChromeHide)
+  onChromeHideRef.current = onChromeHide
+  const chromeVisibleRef = useRef(chromeVisible)
+  chromeVisibleRef.current = chromeVisible
+  const swipeEnabledRef = useRef(swipeEnabled)
+  swipeEnabledRef.current = swipeEnabled
+  const chromeSwipeEnabledRef = useRef(chromeSwipeEnabled)
+  chromeSwipeEnabledRef.current = chromeSwipeEnabled
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const textLayerRef = useRef<HTMLDivElement>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -203,15 +226,37 @@ export const PdfReader = forwardRef<ReaderNavHandle, Props>(function PdfReader(
     activeRenderRef.current = null
   }, [])
 
-  usePageSwipe(wrapRef, {
-    onPrev: goPrev,
-    onNext: goNext,
-    enabled: pageCount > 0 && swipeEnabled && !pageTurn,
-  })
+  const goPrevRef = useRef(goPrev)
+  goPrevRef.current = goPrev
+  const goNextRef = useRef(goNext)
+  goNextRef.current = goNext
+
+  // Same swipe engine as EPUB: ←→ pages, ↑↓ chrome
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el || pageCount <= 0 || pageTurn) return
+
+    return attachSwipe(el, {
+      axis: 'both',
+      threshold: 48,
+      axisRatio: 1.2,
+      onSwipe: (dir) => {
+        if (dir === 'left' || dir === 'right') {
+          if (!swipeEnabledRef.current) return
+          if (dir === 'left') goNextRef.current()
+          else goPrevRef.current()
+          return
+        }
+        if (!chromeSwipeEnabledRef.current) return
+        if (chromeVisibleRef.current) onChromeHideRef.current?.()
+        else onChromeShowRef.current?.()
+      },
+    })
+  }, [pageCount, pageTurn])
 
   useEffect(() => {
     if (!pageTurn) return
-    const t = window.setTimeout(finishPageTurn, 700)
+    const t = window.setTimeout(finishPageTurn, 280)
     return () => window.clearTimeout(t)
   }, [pageTurn, finishPageTurn])
 
@@ -473,14 +518,14 @@ export const PdfReader = forwardRef<ReaderNavHandle, Props>(function PdfReader(
           onSentenceLookup({ sentence: selected.term, anchor })
           return
         }
-        onLookup(selected.term, selected.context, anchor)
+        onLookup(selected.term, selected.context, anchor, selected.occurrence)
         return
       }
 
       const hit = lookupAtPoint(layer, clientX, clientY)
       if (hit) {
         highlightLookup(layer, hit)
-        onLookup(hit.term, hit.context, anchorFromLayer(layer))
+        onLookup(hit.term, hit.context, anchorFromLayer(layer), hit.occurrence)
       }
     },
     [onLookup, onSentenceLookup, gripRange, clearGrips],
@@ -505,7 +550,7 @@ export const PdfReader = forwardRef<ReaderNavHandle, Props>(function PdfReader(
       onSentenceLookup({ sentence: payload.term, anchor })
       return
     }
-    onLookup(payload.term, payload.context, anchor)
+    onLookup(payload.term, payload.context, anchor, payload.occurrence)
   }, [onLookup, onSentenceLookup, gripRange, clearGrips])
 
   const openGripsAt = useCallback((clientX: number, clientY: number) => {

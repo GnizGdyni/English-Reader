@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react'
-import { translate, translateSentence } from '../lib/translate'
+import {
+  clearTranslationCache,
+  translate,
+  translateSentence,
+} from '../lib/translate'
+import {
+  fetchTaggedSentence,
+  findPolishSpan,
+  mapTaggedHitToDisplayed,
+} from '../lib/googleTaggedGloss'
+import { topLookupAnchor } from '../lib/popupAnchor'
 import {
   loadAutoSpeak,
   saveAutoSpeak,
@@ -25,6 +35,21 @@ import {
   addReadingTime,
 } from '../lib/cloudApi'
 import { useChromeSwipe } from '../hooks/useChromeSwipe'
+import {
+  getAiTestMode,
+  loadAiTestMode,
+  setAiTestMode,
+  subscribeAiTestMode,
+  toggleAiOnlyMode,
+  type AiTestMode,
+} from '../lib/aiTestMode'
+import { isGroqEnabled } from '../lib/groqGloss'
+import {
+  isTranslateCacheEnabled,
+  loadTranslateCacheEnabled,
+  setTranslateCacheEnabled,
+  subscribeTranslateCacheEnabled,
+} from '../lib/translateCachePref'
 import type { Theme } from '../lib/theme'
 import type {
   LoadedBook,
@@ -68,6 +93,10 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   const [navLabel, setNavLabel] = useState('')
   const [navState, setNavState] = useState<ReaderNavSnapshot>(EMPTY_NAV)
   const [chromeVisible, setChromeVisible] = useState(true)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [aiTestMode, setAiTestModeState] = useState<AiTestMode>(loadAiTestMode)
+  const [cacheEnabled, setCacheEnabledState] = useState(loadTranslateCacheEnabled)
+  const groqUi = isGroqEnabled()
   const [isMobile, setIsMobile] = useState(
     () =>
       typeof window !== 'undefined' &&
@@ -84,6 +113,7 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   )
   const requestId = useRef(0)
   const sentenceRequestId = useRef(0)
+  const sentenceHighlightId = useRef(0)
   const lastLookupRef = useRef({ key: '', at: 0 })
   const autoSpeakRef = useRef(autoSpeak)
   autoSpeakRef.current = autoSpeak
@@ -105,9 +135,30 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   }, [])
 
   useEffect(() => {
+    setAiTestModeState(getAiTestMode())
+    return subscribeAiTestMode(() => setAiTestModeState(getAiTestMode()))
+  }, [])
+
+  useEffect(() => {
+    setCacheEnabledState(isTranslateCacheEnabled())
+    return subscribeTranslateCacheEnabled(() =>
+      setCacheEnabledState(isTranslateCacheEnabled()),
+    )
+  }, [])
+
+  const toggleAiOnly = useCallback(() => {
+    toggleAiOnlyMode()
+  }, [])
+
+  const toggleTranslateCache = useCallback(() => {
+    const next = !isTranslateCacheEnabled()
+    setTranslateCacheEnabled(next)
+    if (!next) clearTranslationCache()
+  }, [])
+
+  useEffect(() => {
     setNavState(EMPTY_NAV)
     setChromeVisible(true)
-    navRef.current = null
   }, [book.cloudId, book.url, book.name])
 
   const showChrome = useCallback(() => {
@@ -118,9 +169,27 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
     setChromeVisible(false)
   }, [])
 
-  const openSettings = useCallback(() => {
+  const toggleSettings = useCallback(() => {
     setChromeVisible(true)
+    setSettingsOpen((open) => !open)
   }, [])
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false)
+  }, [])
+
+  useEffect(() => {
+    if (!chromeVisible) setSettingsOpen(false)
+  }, [chromeVisible])
+
+  useEffect(() => {
+    if (!settingsOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSettingsOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [settingsOpen])
 
   useChromeSwipe(bodyRef, {
     onShow: showChrome,
@@ -239,10 +308,16 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   )
 
   const lookup = useCallback(
-    async (term: string, context?: string, anchor?: LookupAnchor) => {
+    async (
+      term: string,
+      context?: string,
+      anchor?: LookupAnchor,
+      opts?: { keepSentence?: boolean; occurrence?: number },
+    ) => {
       if (!term || term.length > 120) return
 
-      const key = term.toLowerCase()
+      const occurrence = opts?.occurrence ?? 0
+      const key = `${term.toLowerCase()}::${occurrence}::${(context ?? '').toLowerCase()}`
       const now = Date.now()
       if (
         key === lastLookupRef.current.key &&
@@ -252,8 +327,10 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
       }
       lastLookupRef.current = { key, at: now }
 
-      setSentencePopup(null)
-      sentenceRequestId.current += 1
+      if (!opts?.keepSentence) {
+        setSentencePopup(null)
+        sentenceRequestId.current += 1
+      }
 
       const id = ++requestId.current
       setTranslation((prev) => {
@@ -268,9 +345,28 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
       }
 
       try {
-        const result = await translate(term, context)
+        const result = await translate(term, context, occurrence)
         if (id !== requestId.current) return
         setTranslation({ status: 'ready', result, anchor })
+
+        // Fallback if the Google tag missed this word in the sentence.
+        if (opts?.keepSentence) {
+          setSentencePopup((prev) => {
+            if (!prev || prev.activePl) return prev
+            if (
+              prev.activeEn?.toLowerCase() !== term.toLowerCase() ||
+              (prev.activeEnOccurrence ?? 0) !== occurrence
+            ) {
+              return prev
+            }
+            const gloss = result.translation
+              .split(/[;/|•·]/)[0]
+              ?.trim()
+            if (!gloss || !prev.translation) return prev
+            const span = findPolishSpan(prev.translation, gloss)
+            return span ? { ...prev, activePl: span } : prev
+          })
+        }
       } catch (err) {
         if (id !== requestId.current) return
         setTranslation({
@@ -290,6 +386,7 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
     if (!sentence) return
 
     requestId.current += 1
+    sentenceHighlightId.current += 1
     setTranslation({ status: 'idle' })
 
     const id = ++sentenceRequestId.current
@@ -301,9 +398,9 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
     })
 
     try {
-      const pl = await translateSentence(sentence)
+      const result = await translateSentence(sentence)
       if (id !== sentenceRequestId.current) return
-      if (!pl) {
+      if (!result) {
         setSentencePopup({
           sentence,
           translation: null,
@@ -315,8 +412,11 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
       }
       setSentencePopup({
         sentence,
-        translation: pl,
+        translation: result.translation,
         loading: false,
+        aiUsed: result.aiUsed,
+        aiModel: result.aiModel,
+        align: result.align,
         anchor: payload.anchor,
       })
     } catch (err) {
@@ -331,15 +431,78 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
     }
   }, [])
 
+  const lookupWordFromSentence = useCallback(
+    (word: string, occurrence = 0) => {
+      const cleaned = word.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '').trim()
+      if (!cleaned || !sentencePopup) return
+
+      const sentence = sentencePopup.sentence
+      const shownPl = sentencePopup.translation
+      const highlightId = ++sentenceHighlightId.current
+
+      setSentencePopup({
+        ...sentencePopup,
+        activeEn: cleaned,
+        activeEnOccurrence: occurrence,
+        activePl: undefined,
+      })
+
+      void lookup(cleaned, sentence, topLookupAnchor(), {
+        keepSentence: true,
+        occurrence,
+      })
+
+      void fetchTaggedSentence(cleaned, sentence, undefined, occurrence)
+        .then((tagged) => {
+          if (highlightId !== sentenceHighlightId.current) return
+          const hit = tagged?.hit
+          if (!hit || !shownPl || !tagged?.translation) return
+          const span =
+            findPolishSpan(shownPl, hit) ??
+            mapTaggedHitToDisplayed(shownPl, tagged.translation, hit)
+          if (!span) return
+          setSentencePopup((prev) => {
+            if (
+              !prev ||
+              prev.activeEn?.toLowerCase() !== cleaned.toLowerCase() ||
+              prev.activeEnOccurrence !== occurrence
+            ) {
+              return prev
+            }
+            return { ...prev, activePl: span }
+          })
+        })
+        .catch(() => {
+          /* gloss fallback in lookup() still applies */
+        })
+    },
+    [lookup, sentencePopup],
+  )
+
   const clearTranslation = useCallback(() => {
     requestId.current += 1
+    sentenceHighlightId.current += 1
     stopSpeaking()
     setTranslation({ status: 'idle' })
+    setSentencePopup((prev) =>
+      prev
+        ? {
+            ...prev,
+            activeEn: undefined,
+            activeEnOccurrence: undefined,
+            activePl: undefined,
+          }
+        : prev,
+    )
   }, [])
 
   const clearSentencePopup = useCallback(() => {
     sentenceRequestId.current += 1
+    sentenceHighlightId.current += 1
+    requestId.current += 1
     setSentencePopup(null)
+    setTranslation({ status: 'idle' })
+    stopSpeaking()
   }, [])
 
   const clearAllLookups = useCallback(() => {
@@ -432,8 +595,10 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (studyOpen) {
-          setStudyOpen(false)
+        // Słowniczek obsługuje Escape we własnym komponencie
+        if (studyOpen) return
+        if (translation.status !== 'idle') {
+          clearTranslation()
           return
         }
         if (sentencePopup) {
@@ -455,6 +620,8 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
   }, [
     clearAllLookups,
     clearSentencePopup,
+    clearTranslation,
+    translation.status,
     focusMode,
     sentencePopup,
     setReadingMode,
@@ -485,36 +652,35 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
       className={`reader-shell${focusMode ? ' reader-shell--focus' : ''}${chromeVisible ? ' reader-shell--dock-open' : ''}${!chromeVisible ? ' reader-shell--chrome-hidden' : ''}`}
     >
       <header className="reader-top">
+        <button
+          type="button"
+          className="reader-top__back"
+          onClick={onClose}
+          aria-label="Wstecz"
+        >
+          <svg
+            className="reader-top__back-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M14.5 5.5 8 12l6.5 6.5"
+              stroke="currentColor"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          Wstecz
+        </button>
+
         <div className="reader-top__tools" role="toolbar" aria-label="Menu">
           <button
             type="button"
             className="reader-top__tool"
-            onClick={onClose}
-            title="Biblioteka"
-          >
-            <svg
-              className="reader-top__icon"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                fill="currentColor"
-                d="M6 4.5A2.5 2.5 0 0 1 8.5 2H20v18H8.5A2.5 2.5 0 0 0 6 22.5V4.5Zm2 0V20h10V4H8.5c-.17 0-.33.02-.5.05V4.5Z"
-              />
-              <path
-                fill="currentColor"
-                d="M4 5.5A1.5 1.5 0 0 1 5.5 4H6v16h-.5A1.5 1.5 0 0 1 4 18.5v-13Z"
-                opacity=".55"
-              />
-            </svg>
-            <span className="reader-top__tool-label">Biblioteka</span>
-          </button>
-
-          <button
-            type="button"
-            className="reader-top__tool"
-            onClick={openSettings}
-            title="Ustawienia"
+            title="Szukaj"
+            aria-label="Szukaj"
           >
             <svg
               className="reader-top__icon"
@@ -522,19 +688,20 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
               fill="none"
               aria-hidden="true"
             >
-              <path
-                d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"
+              <circle
+                cx="11"
+                cy="11"
+                r="6.25"
                 stroke="currentColor"
-                strokeWidth="2"
+                strokeWidth="1.9"
               />
               <path
-                d="M19.4 13a7.8 7.8 0 0 0 .1-2l2-1.2-2-3.4-2.3.6a7.6 7.6 0 0 0-1.7-1L15 4h-4l-.5 2a7.6 7.6 0 0 0-1.7 1l-2.3-.6-2 3.4 2 1.2a7.8 7.8 0 0 0 0 2l-2 1.2 2 3.4 2.3-.6a7.6 7.6 0 0 0 1.7 1l.5 2h4l.5-2a7.6 7.6 0 0 0 1.7-1l2.3.6 2-3.4-2-1.2Z"
+                d="m16.2 16.2 4.1 4.1"
                 stroke="currentColor"
-                strokeWidth="1.7"
-                strokeLinejoin="round"
+                strokeWidth="1.9"
+                strokeLinecap="round"
               />
             </svg>
-            <span className="reader-top__tool-label">Ustawienia</span>
           </button>
 
           <button
@@ -550,32 +717,198 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
               <svg
                 className="reader-top__icon"
                 viewBox="0 0 24 24"
+                fill="none"
                 aria-hidden="true"
               >
-                <circle cx="12" cy="12" r="4" fill="currentColor" />
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="3.6"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                />
                 <path
-                  fill="currentColor"
-                  d="M12 2.5a1 1 0 0 1 1 1V5a1 1 0 1 1-2 0V3.5a1 1 0 0 1 1-1Zm0 14a1 1 0 0 1 1 1v1.5a1 1 0 1 1-2 0V17.5a1 1 0 0 1 1-1ZM3.5 11a1 1 0 0 0 0 2H5a1 1 0 1 0 0-2H3.5Zm14 0a1 1 0 1 0 0 2H19a1 1 0 1 0 0-2h-1.5ZM5.99 5.99a1 1 0 0 1 1.41 0l1.06 1.06a1 1 0 0 1-1.41 1.41L5.99 7.4a1 1 0 0 1 0-1.41Zm9.55 9.55a1 1 0 0 1 1.41 0l1.06 1.06a1 1 0 1 1-1.41 1.41l-1.06-1.06a1 1 0 0 1 0-1.41ZM18.01 5.99a1 1 0 0 1 0 1.41l-1.06 1.06a1 1 0 1 1-1.41-1.41l1.06-1.06a1 1 0 0 1 1.41 0ZM8.46 15.54a1 1 0 0 1 0 1.41L7.4 18.01a1 1 0 1 1-1.41-1.41l1.06-1.06a1 1 0 0 1 1.41 0Z"
+                  d="M12 3.2v1.7M12 19.1v1.7M3.2 12h1.7M19.1 12h1.7M5.8 5.8l1.2 1.2M17 17l1.2 1.2M18.2 5.8 17 7M7 17l-1.2 1.2"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
                 />
               </svg>
             ) : (
               <svg
                 className="reader-top__icon"
                 viewBox="0 0 24 24"
+                fill="none"
                 aria-hidden="true"
               >
                 <path
-                  fill="currentColor"
-                  d="M14.3 2.1a1 1 0 0 1 1.2 1.25 8 8 0 1 0 5.15 5.15 1 1 0 0 1 1.25 1.2A10 10 0 1 1 14.3 2.1Z"
+                  d="M15.2 3.4A8.4 8.4 0 1 0 20.6 14 6.7 6.7 0 0 1 15.2 3.4Z"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinejoin="round"
                 />
               </svg>
             )}
-            <span className="reader-top__tool-label">
-              {theme === 'dark' ? 'Jasny' : 'Ciemny'}
-            </span>
+          </button>
+
+          <button
+            type="button"
+            className="reader-top__tool"
+            onClick={openStudy}
+            title="Słownik — zapisane słówka"
+            aria-label="Słownik"
+          >
+            <svg
+              className="reader-top__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8.2 4.2h9.1A1.7 1.7 0 0 1 19 5.9v12.2a1.7 1.7 0 0 1-1.7 1.7H8.2"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M8.2 4.2A1.7 1.7 0 0 0 6.5 5.9v12.2A1.7 1.7 0 0 0 8.2 19.8"
+                stroke="currentColor"
+                strokeWidth="1.9"
+              />
+              <path
+                d="M5.2 7.1h2.2M5.2 10.4h2.2M5.2 13.7h2.2M5.2 17h2.2"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+              />
+            </svg>
+            {studyDeck.length > 0 && (
+              <span className="reader-top__badge">{studyDeck.length}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`reader-top__tool${settingsOpen ? ' reader-top__tool--on' : ''}`}
+            onClick={toggleSettings}
+            title="Ustawienia"
+            aria-label="Ustawienia"
+            aria-expanded={settingsOpen}
+            aria-controls="reader-settings-panel"
+          >
+            <svg
+              className="reader-top__icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 15.4a3.4 3.4 0 1 0 0-6.8 3.4 3.4 0 0 0 0 6.8Z"
+                stroke="currentColor"
+                strokeWidth="1.9"
+              />
+              <path
+                d="M19.4 13a7.8 7.8 0 0 0 .1-2l2-1.2-2-3.4-2.3.6a7.6 7.6 0 0 0-1.7-1L15 4h-4l-.5 2a7.6 7.6 0 0 0-1.7 1l-2.3-.6-2 3.4 2 1.2a7.8 7.8 0 0 0 0 2l-2 1.2 2 3.4 2.3-.6a7.6 7.6 0 0 0 1.7 1l.5 2h4l.5-2a7.6 7.6 0 0 0 1.7-1l2.3.6 2-3.4-2-1.2Z"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
       </header>
+
+      {settingsOpen && (
+        <>
+          <button
+            type="button"
+            className="reader-settings__backdrop"
+            aria-label="Zamknij ustawienia"
+            onClick={closeSettings}
+          />
+          <div
+            id="reader-settings-panel"
+            className="reader-settings"
+            role="dialog"
+            aria-label="Ustawienia"
+          >
+            <div className="reader-settings__head">
+              <h2 className="reader-settings__title">Ustawienia</h2>
+              <button
+                type="button"
+                className="reader-settings__close"
+                onClick={closeSettings}
+                aria-label="Zamknij"
+              >
+                ×
+              </button>
+            </div>
+
+            {groqUi && (
+              <div className="reader-settings__ai-modes" role="group" aria-label="Tryb AI">
+                <span className="reader-settings__ai-title">AI</span>
+                <span className="reader-settings__ai-desc">
+                  {aiTestMode === 'only'
+                    ? 'Tylko AI — każde wyszukiwanie idzie przez AI'
+                    : aiTestMode === 'smart'
+                      ? 'Wspomaga — Google najpierw, AI tylko gdy wynik jest niepewny'
+                      : 'Wyłączone — zero wywołań AI'}
+                </span>
+                <div className="reader-settings__ai-pills">
+                  {(
+                    [
+                      ['off', 'Wyłączone'],
+                      ['smart', 'Wspomaga'],
+                      ['only', 'Tylko AI'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`reader-settings__ai-pill${aiTestMode === mode ? ' reader-settings__ai-pill--on' : ''}`}
+                      aria-pressed={aiTestMode === mode}
+                      onClick={() => setAiTestMode(mode)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <label className="reader-settings__ai-switch">
+              <span className="reader-settings__ai-copy">
+                <span className="reader-settings__ai-title">Cache tłumaczeń</span>
+                <span className="reader-settings__ai-desc">
+                  {cacheEnabled
+                    ? 'Włączony — powtórne wyszukiwania biorą zapisany wynik'
+                    : 'Wyłączony — każde kliknięcie tłumaczy od nowa'}
+                </span>
+              </span>
+              <span className="reader-settings__switch">
+                <input
+                  type="checkbox"
+                  checked={cacheEnabled}
+                  onChange={toggleTranslateCache}
+                  aria-label="Cache tłumaczeń"
+                />
+                <span className="reader-settings__switch-track" aria-hidden />
+              </span>
+            </label>
+
+            {book.format === 'epub' ? (
+              <EpubTypographyControls
+                value={epubTypography}
+                onChange={handleEpubTypography}
+              />
+            ) : (
+              <p className="reader-settings__hint">
+                Regulacja wielkości tekstu jest dostępna dla plików EPUB.
+              </p>
+            )}
+          </div>
+        </>
+      )}
 
       <aside
         className={`reader-bar reader-bar--desktop${focusMode ? ' reader-bar--collapsed' : ''}`}
@@ -702,14 +1035,50 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
             />
           </div>
 
-          {book.format === 'epub' && (
-            <EpubTypographyControls
-              value={epubTypography}
-              onChange={handleEpubTypography}
-            />
-          )}
-
           <div className="reader-bar__actions">
+            {groqUi && (
+              <button
+                type="button"
+                className={`reader-bar__tool${aiTestMode === 'only' ? ' reader-bar__tool--on' : ''}`}
+                onClick={toggleAiOnly}
+                aria-pressed={aiTestMode === 'only'}
+                title={
+                  aiTestMode === 'only'
+                    ? 'Tylko AI — kliknij, by wrócić do AI w trudnych przypadkach'
+                    : 'Tylko AI — zawsze pytaj AI'
+                }
+              >
+                Tylko AI
+              </button>
+            )}
+            <button
+              type="button"
+              className={`reader-bar__tool${settingsOpen ? ' reader-bar__tool--on' : ''}`}
+              onClick={toggleSettings}
+              aria-expanded={settingsOpen}
+              aria-controls="reader-settings-panel"
+              title="Ustawienia"
+            >
+              <svg
+                className="reader-bar__pill-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                />
+                <path
+                  d="M19.4 13a7.8 7.8 0 0 0 .1-2l2-1.2-2-3.4-2.3.6a7.6 7.6 0 0 0-1.7-1L15 4h-4l-.5 2a7.6 7.6 0 0 0-1.7 1l-2.3-.6-2 3.4 2 1.2a7.8 7.8 0 0 0 0 2l-2 1.2 2 3.4 2.3-.6a7.6 7.6 0 0 0 1.7 1l.5 2h4l.5-2a7.6 7.6 0 0 0 1.7-1l2.3.6 2-3.4-2-1.2Z"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              Ustawienia
+            </button>
             <button
               type="button"
               className={`reader-bar__tool${autoSpeak ? ' reader-bar__tool--on' : ''}`}
@@ -826,7 +1195,9 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
                 onChromeHide={hideChrome}
                 initialCfi={book.initialCfi}
                 keepHighlight={keepHighlight}
-                onLookup={lookup}
+                onLookup={(term, context, anchor, occurrence) => {
+                  void lookup(term, context, anchor, { occurrence })
+                }}
                 onSentenceLookup={lookupSentence}
                 onNavLabel={setNavLabel}
                 onProgress={cloudSync ? handleEpubProgress : undefined}
@@ -840,9 +1211,15 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
                 url={book.url}
                 focusMode={focusMode}
                 swipeEnabled={swipeEnabled && !studyOpen}
+                chromeSwipeEnabled={isMobile && !studyOpen}
+                chromeVisible={chromeVisible}
+                onChromeShow={showChrome}
+                onChromeHide={hideChrome}
                 initialPage={book.initialPage ?? 1}
                 keepHighlight={keepHighlight}
-                onLookup={lookup}
+                onLookup={(term, context, anchor, occurrence) => {
+                  void lookup(term, context, anchor, { occurrence })
+                }}
                 onSentenceLookup={lookupSentence}
                 onNavLabel={setNavLabel}
                 onPageChange={cloudSync ? handlePdfPageChange : undefined}
@@ -856,7 +1233,9 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
                 file={book.file}
                 focusMode={focusMode}
                 keepHighlight={keepHighlight}
-                onLookup={lookup}
+                onLookup={(term, context, anchor, occurrence) => {
+                  void lookup(term, context, anchor, { occurrence })
+                }}
                 onSentenceLookup={lookupSentence}
                 onNavLabel={setNavLabel}
                 onProgress={cloudSync ? handleTxtProgress : undefined}
@@ -878,18 +1257,10 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
           onSeekPercent={handleSeekPercent}
           autoSpeak={autoSpeak}
           onToggleAutoSpeak={toggleAutoSpeak}
-          studyCount={studyDeck.length}
-          onOpenStudy={openStudy}
-          epubTypography={
-            book.format === 'epub' ? epubTypography : undefined
-          }
-          onEpubTypographyChange={
-            book.format === 'epub' ? handleEpubTypography : undefined
-          }
         />
       )}
 
-      {!studyOpen && !sentencePopup && (
+      {!studyOpen && translation.status !== 'idle' && (
         <TranslationPanel
           state={translation}
           onClose={clearTranslation}
@@ -899,7 +1270,11 @@ export function Reader({ book, onClose, theme, onToggleTheme, userId }: Props) {
       )}
 
       {sentencePopup && (
-        <SentencePopup state={sentencePopup} onClose={clearSentencePopup} />
+        <SentencePopup
+          state={sentencePopup}
+          onClose={clearSentencePopup}
+          onWordClick={lookupWordFromSentence}
+        />
       )}
 
       {studyOpen && (

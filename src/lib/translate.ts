@@ -5,15 +5,32 @@ import {
   type LocalDictDebug,
   type LocalDictEntry,
 } from './localDict'
-import { fetchGroqGloss, needsGroqBoost } from './groqGloss'
+import { getAiTestMode } from './aiTestMode'
+import {
+  canUseGroq,
+  fetchGroqGloss,
+  fetchGroqSentence,
+  needsGroqBoost,
+  type SentenceAlignPair,
+} from './groqGloss'
+import {
+  contextAroundOccurrence,
+  fetchTaggedContextualGloss,
+  fetchTaggedSentence,
+} from './googleTaggedGloss'
+import {
+  isTranslateCacheEnabled,
+  subscribeTranslateCacheEnabled,
+} from './translateCachePref'
 
-const CACHE_KEY = 'english-reader:translate-v16-groq'
+const CACHE_KEY = 'english-reader:translate-v27-example-tags'
 const CACHE_MAX = 400
 
 const cache = new Map<string, TranslationResult>()
 const inflight = new Map<string, Promise<TranslationResult>>()
 
 function loadPersistentCache() {
+  if (!isTranslateCacheEnabled()) return
   try {
     const raw = localStorage.getItem(CACHE_KEY)
     if (!raw) return
@@ -27,6 +44,7 @@ function loadPersistentCache() {
 }
 
 function savePersistentCache() {
+  if (!isTranslateCacheEnabled()) return
   try {
     const entries = [...cache.entries()].slice(-CACHE_MAX)
     localStorage.setItem(CACHE_KEY, JSON.stringify(entries))
@@ -35,7 +53,20 @@ function savePersistentCache() {
   }
 }
 
-loadPersistentCache()
+if (isTranslateCacheEnabled()) loadPersistentCache()
+
+subscribeTranslateCacheEnabled(() => {
+  if (!isTranslateCacheEnabled()) {
+    cache.clear()
+    try {
+      localStorage.removeItem(CACHE_KEY)
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  loadPersistentCache()
+})
 
 async function fetchMyMemory(text: string): Promise<string | null> {
   const q = text.trim()
@@ -126,6 +157,30 @@ function cleanGloss(term: string, raw: string): string {
   return gloss
 }
 
+/** Strip diacritics → a-z only (comes ↔ komes). */
+function foldLatin(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z]/g, '')
+}
+
+/** MT sometimes returns phonetic Polish of the English word ("comes" → "komes"). */
+function isLikelyTransliteration(term: string, gloss: string): boolean {
+  const t = foldLatin(term)
+  const g = foldLatin(gloss)
+  if (!t || !g || g.length < 3) return false
+  if (g === t) return true
+  if (t.includes(g) || g.includes(t)) return true
+  const tCons = t.replace(/[aeiouy]/g, '')
+  const gCons = g.replace(/[aeiouy]/g, '')
+  if (tCons.length >= 2 && tCons === gCons && Math.abs(t.length - g.length) <= 2) {
+    return true
+  }
+  return false
+}
+
 function isAcceptableGloss(term: string, gloss: string): boolean {
   const g = gloss.toLowerCase().trim()
   const t = term.toLowerCase().trim()
@@ -133,7 +188,17 @@ function isAcceptableGloss(term: string, gloss: string): boolean {
   if (g === t) return false
   if (g.replace(/[^\p{L}]/gu, '') === t.replace(/[^\p{L}]/gu, '')) return false
   if (/mymemory|quota|warning|available free/i.test(gloss)) return false
+  if (isLikelyTransliteration(term, gloss)) return false
+  // Single "word" that is basically still English letters only & same shape
+  if (/^[a-z]+$/i.test(g) && foldLatin(g) === foldLatin(t)) return false
   return true
+}
+
+function tryCleanGloss(term: string, raw: string | null): string | null {
+  if (!raw) return null
+  const gloss = cleanGloss(term, raw)
+  if (!isAcceptableGloss(term, gloss)) return null
+  return gloss
 }
 
 type PosGuess = {
@@ -257,8 +322,8 @@ function posHintQuery(term: string, pos: PosGuess | null): string {
 }
 
 function pickGloss(term: string, directPl: string | null): string {
-  const direct = directPl ? cleanGloss(term, directPl) : ''
-  if (direct && isAcceptableGloss(term, direct)) return direct
+  const direct = tryCleanGloss(term, directPl)
+  if (direct) return direct
   throw new Error('Nie udało się przetłumaczyć. Spróbuj ponownie.')
 }
 
@@ -277,6 +342,32 @@ function describeFormTags(tags: string | null): string | null {
   return null
 }
 
+/**
+ * True when lemma looks like a real inflection of form (come→comes, bake→baked),
+ * not a lookalike (read→reed, book→bake).
+ */
+function isPlausibleInflection(form: string, lemma: string): boolean {
+  const f = form.toLowerCase().trim()
+  const l = lemma.toLowerCase().trim()
+  if (!f || !l) return false
+  if (f === l) return true
+  if (f.startsWith(l) || l.startsWith(f)) return true
+  // Shared stem of 3+ letters (running→run via gerund already caught by prefix;
+  // covers light spelling changes only when clearly same family)
+  if (f.length >= 4 && l.length >= 3 && f.slice(0, 3) === l.slice(0, 3)) {
+    if (f.startsWith(l.slice(0, Math.min(4, l.length)))) return true
+  }
+  return false
+}
+
+function resolveHeadword(term: string, dict: LocalDictDebug): string {
+  if (!dict.ok || !dict.lemma) return term
+  const lemma = dict.lemma.trim()
+  if (!lemma || lemma.toLowerCase() === term.toLowerCase()) return term
+  if (!isPlausibleInflection(term, lemma)) return term
+  return lemma
+}
+
 function buildFormExplanation(dict: LocalDictDebug): string | null {
   const via = dict.viaForm
   if (!via) return null
@@ -284,23 +375,10 @@ function buildFormExplanation(dict: LocalDictDebug): string | null {
   const lemma = via.lemma.trim()
   if (!form || !lemma) return null
   if (form.toLowerCase() === lemma.toLowerCase()) return null
+  if (!isPlausibleInflection(form, lemma)) return null
 
   const kind = describeFormTags(via.tags) ?? 'formą'
   return `Forma „${form}” to ${kind} od „${lemma}”.`
-}
-
-function shortGlossClause(gloss: string | null | undefined): string | null {
-  if (!gloss) return null
-  const first = gloss
-    .split('|')[0]
-    ?.split(/[.;]/)[0]
-    ?.replace(/\s+/g, ' ')
-    .trim()
-  if (!first) return null
-  if (first.length < 18 || first.length > 140) return null
-  // Skip archaic / noisy scraps
-  if (/[ſſ]|\[\.\.\.\]|^\W/.test(first)) return null
-  return first
 }
 
 function contextTokens(context: string | undefined, term: string): Set<string> {
@@ -313,11 +391,21 @@ function contextTokens(context: string | undefined, term: string): Set<string> {
   return out
 }
 
+const EXAMPLE_MAX_WORDS = 10
+
+function exampleWordCount(ex: string): number {
+  return ex.replace(/\s+/g, ' ').trim().split(/\s+/).filter(Boolean).length
+}
+
 function isUsableExample(ex: string): boolean {
   const t = ex.replace(/\s+/g, ' ').trim()
-  if (t.length < 12 || t.length > 160) return false
-  if (/[ſ]|\[\.\.\.\]|^\W/.test(t)) return false
-  if ((t.match(/\s+/g) ?? []).length < 2) return false
+  if (t.length < 8 || t.length > 90) return false
+  // Truncated / noisy dict scraps ([...] or […] )
+  if (/[ſ]|\[\s*\.{2,}\s*\]|\[\s*…\s*\]|…|\.{3}/.test(t)) return false
+  if (/^\W/.test(t)) return false
+  const words = exampleWordCount(t)
+  // Short learner examples: a few words, hard cap 10
+  if (words < 3 || words > EXAMPLE_MAX_WORDS) return false
   return true
 }
 
@@ -362,9 +450,10 @@ function pickExample(
         if (ctx.has(w)) score += 2
       }
 
-      // Prefer mid-length readable examples
-      const len = ex.length
-      if (len >= 35 && len <= 110) score += 2
+      // Prefer shorter examples (max 10 words already enforced)
+      const words = exampleWordCount(ex)
+      if (words <= 6) score += 3
+      else if (words <= 8) score += 1
 
       candidates.push({ ex, score })
     }
@@ -375,35 +464,109 @@ function pickExample(
   }
 
   if (!candidates.length) return null
-  candidates.sort((a, b) => b.score - a.score || a.ex.length - b.ex.length)
+  candidates.sort(
+    (a, b) =>
+      b.score - a.score ||
+      exampleWordCount(a.ex) - exampleWordCount(b.ex) ||
+      a.ex.length - b.ex.length,
+  )
   return candidates[0]!.ex
 }
 
-function primaryEntry(dict: LocalDictDebug): LocalDictEntry | null {
-  if (!dict.ok || !dict.entries?.length) return null
-  return dict.entries.find((e) => e.preferred) ?? dict.entries[0] ?? null
+async function translateExampleSentence(
+  exampleEn: string,
+  term: string,
+  headword: string,
+): Promise<{ pl: string | null; plHit: string | null }> {
+  const tagged = await fetchTaggedSentence(term, exampleEn, headword).catch(
+    () => null,
+  )
+  if (tagged?.translation) {
+    return { pl: tagged.translation, plHit: tagged.hit }
+  }
+  const pl = await fetchTranslation(exampleEn).catch(() => null)
+  return { pl, plHit: null }
+}
+
+/** Closed-class words: Google often echoes English or picks a neighbour. */
+const FUNCTION_GLOSS: Record<string, string> = {
+  the: 'rodzajnik',
+  a: 'rodzajnik',
+  an: 'rodzajnik',
+  of: 'z / od',
+  to: 'do / żeby',
+  and: 'i',
+  or: 'lub / albo',
+  but: 'ale',
+  in: 'w',
+  at: 'przy / w / o',
+  for: 'dla / przez',
+  with: 'z',
+  as: 'jako / gdy',
+  by: 'przez / przy',
+  from: 'z / od',
+  it: 'to / ono',
+  there: 'tam',
+  this: 'ten / ta / to',
+  that: 'tamten / że',
+  these: 'te / ci',
+  those: 'tamte / tamci',
+}
+
+const FUNCTION_NOTE: Record<string, string> = {
+  the: 'Rodzajnik określony — po polsku zwykle pomijany.',
+  a: 'Rodzajnik nieokreślony — „jakiś / pewien”.',
+  an: 'Rodzajnik nieokreślony — „jakiś / pewien”.',
+  of: 'Przyimek — dokładny sens zależy od zdania.',
+  to: 'Przyimek albo znak bezokolicznika.',
+  there: 'Może znaczyć „tam” albo zaczynać „jest / są”.',
+  that: 'Może być „tamten” albo spójnik „że”.',
+}
+
+function functionGloss(term: string): string | null {
+  return FUNCTION_GLOSS[term.toLowerCase()] ?? null
+}
+
+function functionNote(term: string): string | null {
+  return FUNCTION_NOTE[term.toLowerCase()] ?? null
 }
 
 /**
- * Contextual EN→PL word lookup powered by Google + local Kaikki SQLite.
- * Local dict never breaks the main gloss; example/explanation are optional.
+ * Contextual EN→PL word lookup.
+ * Free path: Google sentence with a marked word, then bare-word Google.
+ * Kaikki is only for lemma / form / example — not the Polish gloss.
  */
 export async function translate(
   term: string,
   context?: string,
+  occurrence = 0,
 ): Promise<TranslationResult> {
   const sentence = context?.replace(/\s+/g, ' ').trim() || undefined
   const hasSentence =
     !!sentence && sentence.toLowerCase() !== term.toLowerCase()
+  const occ = Number.isFinite(occurrence) ? Math.max(0, Math.floor(occurrence)) : 0
 
-  const cacheKey = `v16g::${term.toLowerCase()}::${(sentence ?? '').toLowerCase()}`
-  const cached = cache.get(cacheKey)
-  if (cached) return cached
+  // Separate cache for logged-in (AI) vs guest — avoid leaking AI gloss after logout
+  const groqAllowed = await canUseGroq()
+  const aiMode = getAiTestMode()
+  const cacheKey = `v27g::${aiMode}::${groqAllowed ? 'u' : 'g'}::${term.toLowerCase()}::${occ}::${(sentence ?? '').toLowerCase()}`
+  const cacheOn = isTranslateCacheEnabled()
+  if (cacheOn) {
+    const cached = cache.get(cacheKey)
+    if (cached) return cached
+  }
 
   const pending = inflight.get(cacheKey)
   if (pending) return pending
 
-  const promise = translateInternal(term, sentence, hasSentence, cacheKey)
+  const promise = translateInternal(
+    term,
+    sentence,
+    hasSentence,
+    cacheKey,
+    groqAllowed,
+    occ,
+  )
   inflight.set(cacheKey, promise)
   try {
     return await promise
@@ -412,12 +575,73 @@ export async function translate(
   }
 }
 
+export type SentenceTranslation = {
+  translation: string
+  align?: SentenceAlignPair[]
+  aiUsed?: boolean
+  aiModel?: string
+}
+
+/**
+ * Full sentence / multi-word selection.
+ * only → AI first; smart/off → Google first, AI if Google fails.
+ */
 export async function translateSentence(
   sentence: string,
-): Promise<string | null> {
+): Promise<SentenceTranslation | null> {
   const trimmed = sentence.replace(/\s+/g, ' ').trim()
   if (!trimmed) return null
-  return fetchTranslation(trimmed)
+
+  const groqAllowed = await canUseGroq()
+  const onlyAi = groqAllowed && getAiTestMode() === 'only'
+
+  if (onlyAi) {
+    const groq = await fetchGroqSentence({ text: trimmed })
+    if (groq.ok) {
+      return {
+        translation: groq.translation,
+        align: groq.align,
+        aiUsed: true,
+        aiModel: groq.model,
+      }
+    }
+    console.warn('[groq-sentence] failed', { reason: groq.reason })
+  }
+
+  const classic = await fetchTranslation(trimmed)
+  if (classic) return { translation: classic }
+
+  if (groqAllowed && !onlyAi) {
+    const groq = await fetchGroqSentence({ text: trimmed })
+    if (groq.ok) {
+      return {
+        translation: groq.translation,
+        align: groq.align,
+        aiUsed: true,
+        aiModel: groq.model,
+      }
+    }
+    console.warn('[groq-sentence] failed', { reason: groq.reason })
+  }
+
+  return null
+}
+
+/** Find Polish span for a clicked English word from AI align pairs. */
+export function findAlignedPolish(
+  align: SentenceAlignPair[] | undefined,
+  enWord: string,
+): string | null {
+  if (!align?.length) return null
+  const key = enWord.replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!key) return null
+  const exact = align.find((a) => a.en.toLowerCase() === key)
+  if (exact) return exact.pl
+  const partial = align.find(
+    (a) =>
+      a.en.toLowerCase().includes(key) || key.includes(a.en.toLowerCase()),
+  )
+  return partial?.pl ?? null
 }
 
 async function translateInternal(
@@ -425,10 +649,18 @@ async function translateInternal(
   sentence: string | undefined,
   hasSentence: boolean,
   cacheKey: string,
+  groqAllowed: boolean,
+  occurrence: number,
 ): Promise<TranslationResult> {
+  const senseContext =
+    hasSentence && sentence
+      ? contextAroundOccurrence(sentence, term, occurrence)
+      : sentence
   const posGuess =
-    hasSentence && sentence ? guessPos(term, sentence) : morphologyPos(term)
-  const hintQuery = senseHintQuery(term, sentence)
+    hasSentence && senseContext
+      ? guessPos(term, senseContext)
+      : morphologyPos(term)
+  const hintQuery = senseHintQuery(term, senseContext)
 
   const localDictPromise = lookupLocalDict(term).catch(
     (): LocalDictDebug => ({
@@ -438,91 +670,150 @@ async function translateInternal(
     }),
   )
 
-  const [directPl, localDictRaw] = await Promise.all([
-    fetchTranslation(hintQuery),
+  const staticGloss = functionGloss(term)
+  const useTagged =
+    hasSentence &&
+    !!sentence &&
+    !staticGloss &&
+    !/\s/.test(term)
+
+  const [taggedPl, directPl, localDictRaw] = await Promise.all([
+    useTagged
+      ? fetchTaggedContextualGloss(term, sentence!, occurrence).catch(() => null)
+      : Promise.resolve(null),
+    useTagged || staticGloss
+      ? Promise.resolve(null)
+      : fetchTranslation(hintQuery),
     localDictPromise,
   ])
 
   const dict = rankLocalDictByPos(localDictRaw, posGuess?.pos ?? null)
+  const headword = staticGloss ? term : resolveHeadword(term, dict)
 
-  const translation = pickGloss(term, directPl)
-  const headword =
-    dict.ok && dict.lemma && dict.lemma.toLowerCase() !== term.toLowerCase()
-      ? dict.lemma
-      : term
-
-  const formNote = dict.ok ? buildFormExplanation(dict) : null
-  const entry = primaryEntry(dict)
-  const glossClause = shortGlossClause(entry?.gloss)
-
-  const exampleEn = pickExample(
-    dict,
-    term,
-    hasSentence ? sentence : undefined,
-  )
-
-  // Optional extras — never fail the whole lookup
-  const [examplePl, glossPl] = await Promise.all([
-    exampleEn
-      ? fetchTranslation(exampleEn).catch(() => null)
-      : Promise.resolve(null),
-    glossClause
-      ? fetchTranslation(glossClause).catch(() => null)
-      : Promise.resolve(null),
-  ])
-
-  const explanationParts: string[] = []
-  if (formNote) explanationParts.push(formNote)
-  if (glossPl) {
-    const cleaned = glossPl.replace(/\s+/g, ' ').trim()
+  const usedTagged = Boolean(taggedPl)
+  let translation = staticGloss ?? taggedPl
+  if (!translation) {
+    const barePl = directPl ?? (await fetchTranslation(hintQuery))
+    // Prefer lemma for MT when the surface form gave junk ("comes" → "komes")
+    translation = tryCleanGloss(term, barePl)
     if (
-      cleaned &&
-      cleaned.length >= 12 &&
-      cleaned.length <= 180 &&
-      cleaned.toLowerCase() !== translation.toLowerCase()
+      (!translation || isLikelyTransliteration(headword, translation)) &&
+      headword.toLowerCase() !== term.toLowerCase()
     ) {
-      explanationParts.push(cleaned)
+      const lemmaPl = await fetchTranslation(
+        senseHintQuery(headword, senseContext),
+      ).catch(() => null)
+      translation =
+        tryCleanGloss(headword, lemmaPl) ?? tryCleanGloss(term, lemmaPl)
+    }
+    if (!translation) {
+      // Last resort — may still throw if MT failed entirely
+      translation = pickGloss(headword, barePl)
     }
   }
-  const explanation =
-    explanationParts.length > 0 ? explanationParts.join(' ') : undefined
+
+  const formNote = dict.ok ? buildFormExplanation(dict) : null
+
+  // Examples from a rejected lookalike lemma (reed for read) are useless
+  const exampleSource: LocalDictDebug =
+    headword.toLowerCase() === (dict.lemma ?? term).toLowerCase()
+      ? dict
+      : { ...dict, lemma: term, viaForm: null, entries: [] }
+
+  const exampleEn = pickExample(
+    exampleSource,
+    term,
+    hasSentence ? senseContext : undefined,
+  )
+
+  // Optional example PL — do NOT MT English dict definitions (noisy "Aby zbliżyć…")
+  const exampleMt = exampleEn
+    ? await translateExampleSentence(exampleEn, term, headword)
+    : { pl: null, plHit: null }
+
+  const explanation = functionNote(term) ?? formNote ?? undefined
 
   let finalTranslation = translation
   let finalExplanation = explanation
+  let finalExampleEn = exampleEn
+  let finalExamplePl = exampleMt.pl
+  let finalExampleHit = exampleMt.plHit
   let aiUsed = false
   let aiModel: string | undefined
 
-  // Smart fallback (test): Groq only when classic gloss looks weak
-  if (needsGroqBoost(term, translation, hasSentence)) {
+  // Groq only for logged-in users (server also checks JWT)
+  const aiMode = getAiTestMode()
+  if (
+    !staticGloss &&
+    groqAllowed &&
+    needsGroqBoost(term, translation, hasSentence, usedTagged)
+  ) {
+    const verify = aiMode === 'smart'
     const groq = await fetchGroqGloss({
-      term,
+      // Clicked surface form — avoids read→reed / book→bake lookalikes.
+      // Plausible lemma (comes→come) is still preferred when resolved.
+      term: headword,
       context: hasSentence ? sentence : undefined,
-      baseline: translation,
+      googleGloss: translation,
+      verify,
     })
-    if (groq.ok && isAcceptableGloss(term, groq.gloss)) {
-      finalTranslation = cleanGloss(term, groq.gloss)
-      aiUsed = true
-      aiModel = groq.model
-      if (groq.note) {
-        const note = groq.note.trim()
-        if (
-          note &&
-          (!finalExplanation ||
-            !finalExplanation.toLowerCase().includes(note.toLowerCase()))
-        ) {
-          finalExplanation = finalExplanation
-            ? `${finalExplanation} · ${note}`
-            : note
+    if (groq.ok) {
+      const sameAsGoogle =
+        groq.keep === true ||
+        groq.gloss.replace(/\s+/g, ' ').trim().toLowerCase() ===
+          translation.replace(/\s+/g, ' ').trim().toLowerCase()
+      if (verify && sameAsGoogle) {
+        console.info('[groq] kept google', { term, gloss: translation })
+      } else {
+        const cleaned =
+          tryCleanGloss(headword, groq.gloss) ?? tryCleanGloss(term, groq.gloss)
+        if (cleaned) {
+          finalTranslation = cleaned
+          aiUsed = true
+          aiModel = groq.model
         }
+        if (aiUsed && groq.note) {
+          const note = groq.note.trim()
+          if (
+            note &&
+            (!finalExplanation ||
+              !finalExplanation.toLowerCase().includes(note.toLowerCase()))
+          ) {
+            finalExplanation = finalExplanation
+              ? `${finalExplanation} · ${note}`
+              : note
+          }
+        }
+        // Prefer short AI example (≤10 words) when provided
+        if (aiUsed && groq.exampleEn && isUsableExample(groq.exampleEn)) {
+          finalExampleEn = groq.exampleEn.replace(/\s+/g, ' ').trim()
+          const taggedAi = await translateExampleSentence(
+            finalExampleEn,
+            term,
+            headword,
+          )
+          if (taggedAi.pl) {
+            finalExamplePl = taggedAi.pl
+            finalExampleHit = taggedAi.plHit
+          } else {
+            finalExamplePl =
+              groq.examplePl &&
+              groq.examplePl.toLowerCase() !== finalExampleEn.toLowerCase()
+                ? groq.examplePl.replace(/\s+/g, ' ').trim()
+                : null
+            finalExampleHit = null
+          }
+        }
+        console.info('[groq] used', {
+          term,
+          gloss: finalTranslation,
+          model: aiModel,
+          aiUsed,
+          verify,
+        })
       }
-      if (import.meta.env.DEV) {
-        console.info('[groq] used', { term, gloss: finalTranslation, model: aiModel })
-      }
-    } else if (import.meta.env.DEV) {
-      console.info('[groq] skipped', {
-        term,
-        reason: groq.ok ? 'weak_gloss' : groq.reason,
-      })
+    } else if (!groq.ok) {
+      console.warn('[groq] failed', { term, reason: groq.reason })
     }
   }
 
@@ -538,14 +829,21 @@ async function translateInternal(
     if (aiModel) result.aiModel = aiModel
   }
 
-  if (exampleEn) {
+  if (finalExampleEn) {
+    const pl =
+      finalExamplePl &&
+      finalExamplePl.toLowerCase() !== finalExampleEn.toLowerCase() &&
+      !/mymemory|quota|warning/i.test(finalExamplePl)
+        ? finalExamplePl
+        : null
     result.example = {
-      en: exampleEn,
-      pl:
-        examplePl &&
-        examplePl.toLowerCase() !== exampleEn.toLowerCase() &&
-        !/mymemory|quota|warning/i.test(examplePl)
-          ? examplePl
+      en: finalExampleEn,
+      pl,
+      plHit:
+        pl &&
+        finalExampleHit &&
+        pl.toLowerCase().includes(finalExampleHit.toLowerCase())
+          ? finalExampleHit
           : null,
     }
   }
@@ -554,8 +852,10 @@ async function translateInternal(
     result.context = sentence
   }
 
-  cache.set(cacheKey, result)
-  savePersistentCache()
+  if (isTranslateCacheEnabled()) {
+    cache.set(cacheKey, result)
+    savePersistentCache()
+  }
   return result
 }
 

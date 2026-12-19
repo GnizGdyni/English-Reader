@@ -9,6 +9,29 @@ export function getReaderSurfaceRect(): DOMRect | null {
   return el?.getBoundingClientRect() ?? null
 }
 
+/** Anchor near the top of the reading surface (word gloss above sentence popup). */
+export function topLookupAnchor(): LookupAnchor {
+  const page = getReaderSurfaceRect()
+  const pad = 10
+  if (page) {
+    const width = Math.min(320, Math.max(200, page.width - pad * 2))
+    return {
+      top: page.top + pad,
+      left: page.left + (page.width - width) / 2,
+      width,
+      height: 1,
+    }
+  }
+  const vw = window.innerWidth
+  const width = Math.min(320, vw - pad * 2)
+  return {
+    top: pad + (window.visualViewport?.offsetTop ?? 0),
+    left: (vw - width) / 2,
+    width,
+    height: 1,
+  }
+}
+
 /** Map a rect from an iframe document into the top-window viewport. */
 export function viewportRectFromDoc(
   doc: Document,
