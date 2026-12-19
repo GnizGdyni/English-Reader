@@ -115,7 +115,7 @@ GOOGLE is the candidate. keep=true if GOOGLE fits SENTENCE. keep=false only if c
 {"gloss":"wzdłuż","note":"przyimek","exampleEn":"Walk along the path.","examplePl":"Idź wzdłuż ścieżki."}
 gloss=1-4 PL words for TERM (not the sentence). SENTENCE=sense disambiguation only. Do not swap lookalikes (read≠reed). note optional. exampleEn≤10 words + examplePl.`
 
-  const user = verify
+  const userMsg = verify
     ? `TERM: ${term}\nSENTENCE: ${context || '(none)'}\nGOOGLE: ${googleGloss}`
     : context
       ? `TERM: ${term}\nSENTENCE: ${context}`
@@ -137,7 +137,7 @@ gloss=1-4 PL words for TERM (not the sentence). SENTENCE=sense disambiguation on
         max_tokens: 500,
         messages: [
           { role: 'system', content: system },
-          { role: 'user', content: user },
+          { role: 'user', content: userMsg },
         ],
       }),
       signal: ctrl.signal,
